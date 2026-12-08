@@ -2,6 +2,7 @@ package boltdb
 
 import (
 	"encoding/json/v2"
+	stderrors "errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -59,7 +60,10 @@ const (
 // boltdb: datasource:<Source ID> -> datasourceTypes.DataSource
 
 type Config struct {
-	Path         string
+	Path string
+	// OverlayPath is the overlay to read the database at Path through, and
+	// for Update to keep. Empty for a database on its own.
+	OverlayPath  string
 	PutBatchSize int
 
 	Options *bolt.Options
@@ -70,10 +74,16 @@ type Connection struct {
 
 	conn *bolt.DB
 
-	// afterWrite, which only tests set, runs at the end of each write
-	// transaction of Update: its error fails the transaction, as a commit of
-	// the database that fails does.
-	afterWrite func() error
+	overlay *bolt.DB
+	// layer is nil, and overlayErr says why, while the overlay cannot be
+	// used with the database.
+	layer      *layer
+	overlayErr error
+
+	// afterMirror, which only tests set, runs at the end of each write
+	// transaction of Update, once the overlay has taken the write: its error
+	// fails the transaction, as a commit of the database that fails does.
+	afterMirror func() error
 }
 
 func (c *Connection) Open() error {
@@ -92,14 +102,33 @@ func (c *Connection) Open() error {
 	}
 	c.conn = db
 
+	if c.Config.OverlayPath != "" {
+		if err := c.openOverlay(); err != nil {
+			_ = c.conn.Close() //nolint:errcheck
+			c.conn = nil
+			return errors.Wrap(err, "open overlay")
+		}
+	}
+
 	return nil
 }
 
 func (c *Connection) Close() error {
-	if c.conn == nil {
-		return nil
+	var oerr error
+	if c.overlay != nil {
+		oerr = errors.Wrap(c.overlay.Close(), "close overlay")
+		c.overlay = nil
 	}
-	return c.conn.Close()
+	if c.conn == nil {
+		return oerr
+	}
+	if err := c.conn.Close(); err != nil {
+		if oerr != nil {
+			return stderrors.Join(err, oerr)
+		}
+		return err
+	}
+	return oerr
 }
 
 func (c *Connection) GetMetadata() (*dbTypes.Metadata, error) {
@@ -127,6 +156,10 @@ func (c *Connection) GetMetadata() (*dbTypes.Metadata, error) {
 }
 
 func (c *Connection) PutMetadata(metadata dbTypes.Metadata) error {
+	if c.overlay != nil {
+		return errors.New("put metadata does not write to the overlay: open the database without it")
+	}
+
 	return c.conn.Update(func(tx *bolt.Tx) error {
 		if err := putMetadata(tx, metadata); err != nil {
 			return errors.Wrap(err, "put metadata")
@@ -173,6 +206,10 @@ type pkgIndex map[ecosystemTypes.Ecosystem]map[string]map[dataTypes.RootID]struc
 // Atomicity across batches is not guaranteed; if an error occurs mid-way, the database may
 // contain partial data and should be re-created from scratch (db init + db add).
 func (c *Connection) Put(root string) error {
+	if c.overlay != nil {
+		return errors.New("put does not write to the overlay: open the database without it")
+	}
+
 	batchSize := c.Config.PutBatchSize
 	if batchSize <= 0 {
 		batchSize = defaultPutBatchSize
@@ -823,7 +860,7 @@ func putCWE(tx *bolt.Tx, w cweTypes.CWE) error {
 
 func (c *Connection) GetAttack(kind kindTypes.Kind, id string) (map[sourceTypes.SourceID]attackTypes.Attack, error) {
 	var m map[sourceTypes.SourceID]attackTypes.Attack
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		parent := tx.Bucket([]byte("attack"))
 		if parent == nil {
 			return errors.Errorf("%q is not exists", "attack")
@@ -854,7 +891,7 @@ func (c *Connection) GetAttack(kind kindTypes.Kind, id string) (map[sourceTypes.
 
 func (c *Connection) GetCAPEC(id string) (map[sourceTypes.SourceID]capecTypes.CAPEC, error) {
 	var m map[sourceTypes.SourceID]capecTypes.CAPEC
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		b := tx.Bucket([]byte("capec"))
 		if b == nil {
 			return errors.Errorf("%q is not exists", "capec")
@@ -875,7 +912,7 @@ func (c *Connection) GetCAPEC(id string) (map[sourceTypes.SourceID]capecTypes.CA
 
 func (c *Connection) GetCWE(id string) (map[sourceTypes.SourceID]cweTypes.CWE, error) {
 	var m map[sourceTypes.SourceID]cweTypes.CWE
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		b := tx.Bucket([]byte("cwe"))
 		if b == nil {
 			return errors.Errorf("%q is not exists", "cwe")
@@ -896,7 +933,7 @@ func (c *Connection) GetCWE(id string) (map[sourceTypes.SourceID]cweTypes.CWE, e
 
 func (c *Connection) GetRoot(id dataTypes.RootID) (dbTypes.VulnerabilityData, error) {
 	var d dbTypes.VulnerabilityData
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		vb := tx.Bucket([]byte("vulnerability"))
 		if vb == nil {
 			return errors.Errorf("%q is not exists", "vulnerability")
@@ -958,7 +995,7 @@ func (c *Connection) GetRoot(id dataTypes.RootID) (dbTypes.VulnerabilityData, er
 
 func (c *Connection) GetAdvisory(id advisoryContentTypes.AdvisoryID) (map[sourceTypes.SourceID]map[dataTypes.RootID][]advisoryTypes.Advisory, error) {
 	var m map[sourceTypes.SourceID]map[dataTypes.RootID][]advisoryTypes.Advisory
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		vb := tx.Bucket([]byte("vulnerability"))
 		if vb == nil {
 			return errors.Errorf("%q is not exists", "vulnerability")
@@ -987,7 +1024,7 @@ func (c *Connection) GetAdvisory(id advisoryContentTypes.AdvisoryID) (map[source
 
 func (c *Connection) GetVulnerability(id vulnerabilityContentTypes.VulnerabilityID) (map[sourceTypes.SourceID]map[dataTypes.RootID][]vulnerabilityTypes.Vulnerability, error) {
 	var m map[sourceTypes.SourceID]map[dataTypes.RootID][]vulnerabilityTypes.Vulnerability
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		vb := tx.Bucket([]byte("vulnerability"))
 		if vb == nil {
 			return errors.Errorf("%q is not exists", "vulnerability")
@@ -1016,8 +1053,8 @@ func (c *Connection) GetVulnerability(id vulnerabilityContentTypes.Vulnerability
 
 func (c *Connection) GetEcosystems() ([]ecosystemTypes.Ecosystem, error) {
 	var es []ecosystemTypes.Ecosystem
-	if err := c.conn.View(func(tx *bolt.Tx) error {
-		return tx.ForEach(func(name []byte, _ *bolt.Bucket) error {
+	if err := c.view(func(tx *layeredTx) error {
+		return tx.ForEachBucket(func(name []byte) error {
 			switch n := string(name); n {
 			case "metadata", "vulnerability", "attack", "capec", "cwe", "datasource":
 			default:
@@ -1033,7 +1070,7 @@ func (c *Connection) GetEcosystems() ([]ecosystemTypes.Ecosystem, error) {
 
 func (c *Connection) GetIndex(ecosystem ecosystemTypes.Ecosystem, query string) ([]dataTypes.RootID, error) {
 	var rootIDs []dataTypes.RootID
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		eb := tx.Bucket([]byte(ecosystem))
 		if eb == nil {
 			return errors.Wrapf(dbTypes.ErrNotFoundEcosystem, "%q not found", ecosystem)
@@ -1062,7 +1099,7 @@ func (c *Connection) GetIndex(ecosystem ecosystemTypes.Ecosystem, query string) 
 
 func (c *Connection) GetDetection(ecosystem ecosystemTypes.Ecosystem, rootID dataTypes.RootID) (map[sourceTypes.SourceID][]conditionTypes.Condition, error) {
 	var m map[sourceTypes.SourceID][]conditionTypes.Condition
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		eb := tx.Bucket([]byte(ecosystem))
 		if eb == nil {
 			return errors.Wrapf(dbTypes.ErrNotFoundEcosystem, "%q not found", ecosystem)
@@ -1091,7 +1128,7 @@ func (c *Connection) GetDetection(ecosystem ecosystemTypes.Ecosystem, rootID dat
 
 func (c *Connection) GetMicrosoftKB(kbid string) (map[sourceTypes.SourceID]microsoftkbTypes.KB, error) {
 	var m map[sourceTypes.SourceID]microsoftkbTypes.KB
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		eb := tx.Bucket([]byte(ecosystemTypes.EcosystemTypeMicrosoft))
 		if eb == nil {
 			return errors.Wrapf(dbTypes.ErrNotFoundEcosystem, "%q not found", ecosystemTypes.EcosystemTypeMicrosoft)
@@ -1120,7 +1157,7 @@ func (c *Connection) GetMicrosoftKB(kbid string) (map[sourceTypes.SourceID]micro
 
 func (c *Connection) GetDataSources() ([]datasourceTypes.DataSource, error) {
 	var ds []datasourceTypes.DataSource
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		sb := tx.Bucket([]byte("datasource"))
 		if sb == nil {
 			return errors.Errorf("%q is not exists", "datasource")
@@ -1142,7 +1179,7 @@ func (c *Connection) GetDataSources() ([]datasourceTypes.DataSource, error) {
 
 func (c *Connection) GetDataSource(id sourceTypes.SourceID) (datasourceTypes.DataSource, error) {
 	var v datasourceTypes.DataSource
-	if err := c.conn.View(func(tx *bolt.Tx) error {
+	if err := c.view(func(tx *layeredTx) error {
 		sb := tx.Bucket([]byte("datasource"))
 		if sb == nil {
 			return errors.Errorf("%q is not exists", "datasource")
@@ -1165,6 +1202,10 @@ func (c *Connection) GetDataSource(id sourceTypes.SourceID) (datasourceTypes.Dat
 }
 
 func (c *Connection) DeleteAll() error {
+	if c.overlay != nil {
+		return errors.New("delete all does not write to the overlay: open the database without it")
+	}
+
 	return c.conn.Update(func(tx *bolt.Tx) error {
 		var ns [][]byte
 		if err := tx.ForEach(func(name []byte, _ *bolt.Bucket) error {
@@ -1185,6 +1226,10 @@ func (c *Connection) DeleteAll() error {
 }
 
 func (c *Connection) Initialize() error {
+	if c.overlay != nil {
+		return errors.New("initialize does not write to the overlay: open the database without it")
+	}
+
 	return c.conn.Update(func(tx *bolt.Tx) error {
 		if _, err := tx.CreateBucket([]byte("metadata")); err != nil {
 			return errors.Wrapf(err, "create %q", "metadata")

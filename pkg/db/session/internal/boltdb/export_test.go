@@ -8,7 +8,12 @@ func (c *Connection) Conn() *bbolt.DB {
 	return c.conn
 }
 
-// SetAfterWrite has fn fail a write transaction of Update.
-func (c *Connection) SetAfterWrite(fn func() error) {
-	c.afterWrite = fn
+func (c *Connection) Overlay() *bbolt.DB {
+	return c.overlay
+}
+
+// SetAfterMirror has fn fail a write transaction of Update after the overlay
+// took the write.
+func (c *Connection) SetAfterMirror(fn func() error) {
+	c.afterMirror = fn
 }

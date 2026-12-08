@@ -155,4 +155,22 @@ func TestUpdate_errors(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("overlay missing", func(t *testing.T) {
+		dbpath := filepath.Join(t.TempDir(), "vuls.db")
+		if err := dbInit.Init(dbInit.WithDBPath(dbpath)); err != nil {
+			t.Fatalf("init db. error = %v", err)
+		}
+		if err := dbAdd.Add(a, dbAdd.WithDBPath(dbpath)); err != nil {
+			t.Fatalf("add %s. error = %v", a, err)
+		}
+
+		overlay := filepath.Join(t.TempDir(), "vuls.overlay.db")
+		if err := dbUpdate.Update(a, a, dbUpdate.WithDBPath(dbpath), dbUpdate.WithOverlay(overlay)); err == nil {
+			t.Error("Update() error = nil, want an error")
+		}
+		if _, err := os.Stat(overlay); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("stat %s error = %v, want %v: Update() created it", overlay, err, os.ErrNotExist)
+		}
+	})
 }

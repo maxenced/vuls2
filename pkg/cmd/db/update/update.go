@@ -21,6 +21,7 @@ func NewCmd() *cobra.Command {
 	options := struct {
 		dbtype  utilflag.DBType
 		dbpath  string
+		overlay string
 		changes string
 		order   []string
 		debug   bool
@@ -78,14 +79,19 @@ func NewCmd() *cobra.Command {
 		changes nothing: an update that failed part way is finished by running
 		it again with the same arguments. Until then the db holds some files
 		of each repository, and another update of it is refused.
+
+		--overlay names the overlay of the db (see vuls db overlay), which
+		gets every key the update puts or deletes: a reader that has the base
+		of the overlay then only needs the overlay to read what the db holds.
 		`),
 		Example: heredoc.Doc(`
 		$ vuls db update vuls-data-extracted-arch.old vuls-data-extracted-arch
 		$ git -C vuls-data-extracted-arch diff --no-renames --name-only -z HEAD~1 HEAD | vuls db update vuls-data-extracted-arch.old vuls-data-extracted-arch --changes -
+		$ vuls db update vuls-data-extracted-arch.old vuls-data-extracted-arch --overlay vuls.overlay.db
 		`),
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			opts := []db.Option{db.WithDBType(options.dbtype.String()), db.WithDBPath(options.dbpath), db.WithDebug(options.debug)}
+			opts := []db.Option{db.WithDBType(options.dbtype.String()), db.WithDBPath(options.dbpath), db.WithOverlay(options.overlay), db.WithDebug(options.debug)}
 			if cmd.Flags().Changed("changes") {
 				paths, err := readChanges(options.changes)
 				if err != nil {
@@ -111,6 +117,7 @@ func NewCmd() *cobra.Command {
 	cmd.Flags().VarP(&options.dbtype, "dbtype", "", "vuls db type (default: boltdb, accepts: [boltdb])")
 	_ = cmd.RegisterFlagCompletionFunc("dbtype", utilflag.DBTypeCompletion)
 	cmd.Flags().StringVarP(&options.dbpath, "dbpath", "", options.dbpath, "vuls db path")
+	cmd.Flags().StringVarP(&options.overlay, "overlay", "", options.overlay, "overlay of the db, to write the changes to as well")
 	cmd.Flags().StringVarP(&options.changes, "changes", "", options.changes, "file listing the paths that differ between the two repositories, one per line or NUL-separated (\"-\" reads stdin); without it the two trees are compared")
 	cmd.Flags().StringSliceVarP(&options.order, "order", "", options.order, "IDs of the data sources of the db in the order they were added, comma-separated")
 	cmd.Flags().BoolVarP(&options.debug, "debug", "d", options.debug, "debug mode")

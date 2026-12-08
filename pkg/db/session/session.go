@@ -36,6 +36,8 @@ type Storage interface {
 
 	Put(string) error
 	Update(dbTypes.SourceUpdate) error
+	InitOverlay() error
+	ApplyOverlay() error
 	GetRoot(dataTypes.RootID) (dbTypes.VulnerabilityData, error)
 	GetAdvisory(advisoryContentTypes.AdvisoryID) (map[sourceTypes.SourceID]map[dataTypes.RootID][]advisoryTypes.Advisory, error)
 	GetVulnerability(vulnerabilityContentTypes.VulnerabilityID) (map[sourceTypes.SourceID]map[dataTypes.RootID][]vulnerabilityTypes.Vulnerability, error)
@@ -54,8 +56,11 @@ type Storage interface {
 }
 
 type Config struct {
-	Type      string
-	Path      string
+	Type string
+	Path string
+	// Overlay is the path of the overlay to read the database at Path
+	// through, and for Update to keep. Empty for a database on its own.
+	Overlay   string
 	Debug     bool
 	Options   StorageOptions
 	WithCache bool
@@ -74,7 +79,7 @@ func (c Config) New() (*Session, error) {
 	s, err := func() (Storage, error) {
 		switch c.Type {
 		case "boltdb":
-			return &boltdb.Connection{Config: &boltdb.Config{Path: c.Path, Options: c.Options.BoltDB}}, nil
+			return &boltdb.Connection{Config: &boltdb.Config{Path: c.Path, OverlayPath: c.Overlay, Options: c.Options.BoltDB}}, nil
 		default:
 			return nil, errors.Errorf("%s is not support dbtype", c.Type)
 		}

@@ -81,7 +81,7 @@ var updateDirs = []string{"data", "microsoftkb", "attack", "capec", "cwe"}
 // Writes are batched into transactions of up to Config.PutBatchSize files,
 // removals first. Each transaction leaves the database consistent, and
 // applying a file twice changes nothing, so an Update that failed part way
-// is finished by running it again with the same trees and paths.
+// is finished by running it again with the same trees, paths and overlay.
 // Until then the database holds some files of u.New and some of u.Old, which
 // metadata -> update records from the first write to the last: another
 // Update is refused, as it would take the files already applied for the ones
@@ -108,6 +108,9 @@ func (c *Connection) Update(u dbTypes.SourceUpdate) error {
 	if old.ID != datasource.ID {
 		return errors.Errorf("unexpected data source. old: %q, new: %q", old.ID, datasource.ID)
 	}
+	if c.overlay != nil && c.overlayErr != nil {
+		return c.overlayErr
+	}
 
 	rank := make(map[sourceTypes.SourceID]int, len(u.Order))
 	for i, id := range u.Order {
@@ -117,8 +120,12 @@ func (c *Connection) Update(u dbTypes.SourceUpdate) error {
 		rank[id] = i
 	}
 
-	// What an Update that did not finish left in the database.
-	var unfinished *updateMarker
+	var (
+		meta dbTypes.Metadata
+		// What an Update that did not finish left in the database, and in
+		// its overlay when the overlay took a write the database did not.
+		unfinished, ahead *updateMarker
+	)
 	if err := c.conn.View(func(tx *bolt.Tx) error {
 		sb := tx.Bucket([]byte("datasource"))
 		if sb == nil {
@@ -153,10 +160,11 @@ func (c *Connection) Update(u dbTypes.SourceUpdate) error {
 			}
 		}
 
-		if _, err := readMetadata(tx); err != nil {
+		var err error
+		meta, err = readMetadata(tx)
+		if err != nil {
 			return errors.Wrap(err, "read metadata")
 		}
-		var err error
 		unfinished, err = getUpdateMarker(tx)
 		if err != nil {
 			return errors.Wrap(err, "get update marker")
@@ -164,6 +172,15 @@ func (c *Connection) Update(u dbTypes.SourceUpdate) error {
 		return nil
 	}); err != nil {
 		return errors.Wrap(err, "check database")
+	}
+	if c.overlay != nil {
+		if err := c.overlay.View(func(tx *bolt.Tx) error {
+			var err error
+			ahead, err = getUpdateMarker(tx)
+			return err
+		}); err != nil {
+			return errors.Wrapf(err, "get update marker of overlay %s", c.Config.OverlayPath)
+		}
 	}
 
 	paths, err := func() ([]string, error) {
@@ -191,9 +208,20 @@ func (c *Connection) Update(u dbTypes.SourceUpdate) error {
 	if err != nil {
 		return errors.Wrap(err, "marshal datasource")
 	}
-	marker := updateMarker{DataSource: datasource.ID, Digest: updateDigest(dsbs, paths)}
-	if unfinished != nil && *unfinished != marker {
-		return errors.Errorf("an update of %q did not finish: run it again with the same trees and paths before another one", unfinished.DataSource)
+	marker := updateMarker{DataSource: datasource.ID, Digest: updateDigest(dsbs, c.overlay != nil, paths)}
+	for _, m := range []*updateMarker{unfinished, ahead} {
+		if m != nil && *m != marker {
+			return errors.Errorf("an update of %q did not finish: run it again with the same trees, paths and overlay before another one", m.DataSource)
+		}
+	}
+	if c.overlay != nil {
+		// What the overlay holds is read from the database, not from it. The
+		// database is one write behind when this update failed while it was
+		// committing the last one, which the overlay had taken already.
+		if !meta.LastModified.Equal(c.layer.modified) && (unfinished == nil || c.layer.previous.IsZero() || !meta.LastModified.Equal(c.layer.previous)) {
+			return errors.Errorf("the database does not hold what its overlay does: apply the overlay first. db last modified: %s, overlay last modified: %s",
+				meta.LastModified.Format(time.RFC3339Nano), c.layer.modified.Format(time.RFC3339Nano))
+		}
 	}
 
 	// Removals first, over every path, before anything is put: a root that
@@ -225,7 +253,7 @@ func (c *Connection) Update(u dbTypes.SourceUpdate) error {
 			if err := st.flush(tx); err != nil {
 				return errors.Wrap(err, "flush")
 			}
-			return c.written()
+			return c.mirror(tx, st.touched, nil, time.Time{})
 		}); err != nil {
 			return errors.Wrap(err, "remove batch")
 		}
@@ -244,13 +272,32 @@ func (c *Connection) Update(u dbTypes.SourceUpdate) error {
 			if err := st.flush(tx); err != nil {
 				return errors.Wrap(err, "flush")
 			}
-			return c.written()
+			return c.mirror(tx, st.touched, nil, time.Time{})
 		}); err != nil {
 			return errors.Wrap(err, "put batch")
 		}
 	}
 
+	// With an overlay, the last write is the one a database that failed to
+	// commit it is behind its overlay by: the marker tells that database from
+	// a copy that missed a whole update, even when no file was applied.
+	if !marked && c.overlay != nil {
+		if err := c.conn.Update(func(tx *bolt.Tx) error {
+			if err := putUpdateMarker(tx, marker); err != nil {
+				return errors.Wrap(err, "put update marker")
+			}
+			return c.mirror(tx, nil, nil, time.Time{})
+		}); err != nil {
+			return errors.Wrap(err, "put update marker")
+		}
+	}
+
 	if err := c.conn.Update(func(tx *bolt.Tx) error {
+		previous, err := readMetadata(tx)
+		if err != nil {
+			return errors.Wrap(err, "read metadata")
+		}
+
 		if err := tx.Bucket([]byte("datasource")).Put([]byte(datasource.ID), dsbs); err != nil {
 			return errors.Wrapf(err, "put %q", fmt.Sprintf("datasource -> %q", datasource.ID))
 		}
@@ -267,7 +314,7 @@ func (c *Connection) Update(u dbTypes.SourceUpdate) error {
 			return errors.Wrap(err, "put metadata")
 		}
 
-		return c.written()
+		return c.mirror(tx, map[overlayKey]struct{}{{path: "datasource", key: string(datasource.ID)}: {}}, &metadata, previous.LastModified)
 	}); err != nil {
 		return errors.Wrap(err, "put datasource and metadata")
 	}
@@ -277,14 +324,18 @@ func (c *Connection) Update(u dbTypes.SourceUpdate) error {
 
 // updateMarker is what metadata -> update holds while an Update has written
 // to the database and has not finished: the data source it updates, and the
-// SHA-256 of what it applies (datasource.json of the new tree and the paths).
+// SHA-256 of what it applies (datasource.json of the new tree, whether an
+// overlay takes the writes, the paths).
 type updateMarker struct {
 	DataSource sourceTypes.SourceID `json:"data_source"`
 	Digest     string               `json:"digest"`
 }
 
-func updateDigest(datasource []byte, paths []string) string {
-	bs := slices.Clone(datasource)
+func updateDigest(datasource []byte, overlay bool, paths []string) string {
+	bs := append(slices.Clone(datasource), 0, 0)
+	if overlay {
+		bs[len(bs)-1] = 1
+	}
 	for _, p := range paths {
 		bs = append(append(bs, 0), p...)
 	}
@@ -323,10 +374,14 @@ func putUpdateMarker(tx *bolt.Tx, m updateMarker) error {
 	return nil
 }
 
-// written ends a write transaction of Update.
-func (c *Connection) written() error {
-	if c.afterWrite != nil {
-		return c.afterWrite()
+// checkNoUpdateMarker fails on a database an Update did not finish on.
+func checkNoUpdateMarker(tx *bolt.Tx) error {
+	m, err := getUpdateMarker(tx)
+	if err != nil {
+		return errors.Wrap(err, "get update marker")
+	}
+	if m != nil {
+		return errors.Errorf("an update of %q did not finish: run it again with the same trees, paths and overlay first", m.DataSource)
 	}
 	return nil
 }
@@ -519,6 +574,9 @@ type updateBatch struct {
 
 	ecosystems  map[ecosystemTypes.Ecosystem]struct{}
 	attackKinds map[kindTypes.Kind]struct{}
+
+	// touched has the keys the batch put or deleted, for the overlay.
+	touched map[overlayKey]struct{}
 }
 
 func newUpdateBatch(rank map[sourceTypes.SourceID]int) *updateBatch {
@@ -528,22 +586,30 @@ func newUpdateBatch(rank map[sourceTypes.SourceID]int) *updateBatch {
 		indexDel:    make(pkgIndex),
 		ecosystems:  make(map[ecosystemTypes.Ecosystem]struct{}),
 		attackKinds: make(map[kindTypes.Kind]struct{}),
+		touched:     make(map[overlayKey]struct{}),
 	}
 }
 
-// put puts bs at key of b, unless b holds it already.
-func (st *updateBatch) put(b *bolt.Bucket, key string, bs []byte) error {
+// touch records that key of the bucket at path may have been written.
+func (st *updateBatch) touch(key string, path ...string) {
+	st.touched[overlayKey{path: strings.Join(path, pathSeparator), key: key}] = struct{}{}
+}
+
+// put puts bs at key of b, the bucket at path, unless b holds it already.
+func (st *updateBatch) put(b *bolt.Bucket, key string, bs []byte, path ...string) error {
 	if bytes.Equal(b.Get([]byte(key)), bs) {
 		return nil
 	}
+	st.touch(key, path...)
 	return b.Put([]byte(key), bs)
 }
 
-// delete deletes key of b, when b holds it.
-func (st *updateBatch) delete(b *bolt.Bucket, key string) error {
+// delete deletes key of b, the bucket at path, when b holds it.
+func (st *updateBatch) delete(b *bolt.Bucket, key string, path ...string) error {
 	if b.Get([]byte(key)) == nil {
 		return nil
 	}
+	st.touch(key, path...)
 	return b.Delete([]byte(key))
 }
 
@@ -639,7 +705,7 @@ func updateIndexEntry(tx *bolt.Tx, st *updateBatch, eco ecosystemTypes.Ecosystem
 		return nil
 	}
 	if len(rootIDs) == 0 {
-		if err := st.delete(eib, pkg); err != nil {
+		if err := st.delete(eib, pkg, string(eco), "index"); err != nil {
 			return errors.Wrapf(err, "delete %q", fmt.Sprintf("%s -> index -> %s", eco, pkg))
 		}
 		return nil
@@ -649,7 +715,7 @@ func updateIndexEntry(tx *bolt.Tx, st *updateBatch, eco ecosystemTypes.Ecosystem
 	if err != nil {
 		return errors.Wrap(err, "marshal root IDs")
 	}
-	if err := st.put(eib, pkg, bs); err != nil {
+	if err := st.put(eib, pkg, bs, string(eco), "index"); err != nil {
 		return errors.Wrapf(err, "put %q", fmt.Sprintf("%s -> index -> %s", eco, pkg))
 	}
 	return nil
@@ -757,7 +823,7 @@ func removeUpdatedFile(tx *bolt.Tx, st *updateBatch, u dbTypes.SourceUpdate, p s
 		}
 		if eb := tx.Bucket([]byte(ecosystemTypes.EcosystemTypeMicrosoft)); eb != nil {
 			if ekb := eb.Bucket([]byte("kb")); ekb != nil {
-				if err := deleteSourceEntry[microsoftkbTypes.KB](st, ekb, okb.KBID, okb.DataSource.ID, fmt.Sprintf("%s -> kb -> %s", ecosystemTypes.EcosystemTypeMicrosoft, okb.KBID)); err != nil {
+				if err := deleteSourceEntry[microsoftkbTypes.KB](st, ekb, okb.KBID, okb.DataSource.ID, fmt.Sprintf("%s -> kb -> %s", ecosystemTypes.EcosystemTypeMicrosoft, okb.KBID), ecosystemTypes.EcosystemTypeMicrosoft, "kb"); err != nil {
 					return false, errors.Wrap(err, "remove microsoft kb")
 				}
 				st.ecosystems[ecosystemTypes.EcosystemTypeMicrosoft] = struct{}{}
@@ -779,7 +845,7 @@ func removeUpdatedFile(tx *bolt.Tx, st *updateBatch, u dbTypes.SourceUpdate, p s
 		}
 		if parent := tx.Bucket([]byte("attack")); parent != nil {
 			if b := parent.Bucket([]byte(string(oa.Kind))); b != nil {
-				if err := deleteSourceEntry[attackTypes.Attack](st, b, oa.ID, oa.DataSource.ID, fmt.Sprintf("attack -> %s -> %s", oa.Kind, oa.ID)); err != nil {
+				if err := deleteSourceEntry[attackTypes.Attack](st, b, oa.ID, oa.DataSource.ID, fmt.Sprintf("attack -> %s -> %s", oa.Kind, oa.ID), "attack", string(oa.Kind)); err != nil {
 					return false, errors.Wrap(err, "remove attack")
 				}
 				st.attackKinds[oa.Kind] = struct{}{}
@@ -800,7 +866,7 @@ func removeUpdatedFile(tx *bolt.Tx, st *updateBatch, u dbTypes.SourceUpdate, p s
 			}
 		}
 		if b := tx.Bucket([]byte("capec")); b != nil {
-			if err := deleteSourceEntry[capecTypes.CAPEC](st, b, oc.ID, oc.DataSource.ID, fmt.Sprintf("capec -> %s", oc.ID)); err != nil {
+			if err := deleteSourceEntry[capecTypes.CAPEC](st, b, oc.ID, oc.DataSource.ID, fmt.Sprintf("capec -> %s", oc.ID), "capec"); err != nil {
 				return false, errors.Wrap(err, "remove capec")
 			}
 		}
@@ -819,7 +885,7 @@ func removeUpdatedFile(tx *bolt.Tx, st *updateBatch, u dbTypes.SourceUpdate, p s
 			}
 		}
 		if b := tx.Bucket([]byte("cwe")); b != nil {
-			if err := deleteSourceEntry[cweTypes.CWE](st, b, ow.ID, ow.DataSource.ID, fmt.Sprintf("cwe -> %s", ow.ID)); err != nil {
+			if err := deleteSourceEntry[cweTypes.CWE](st, b, ow.ID, ow.DataSource.ID, fmt.Sprintf("cwe -> %s", ow.ID), "cwe"); err != nil {
 				return false, errors.Wrap(err, "remove cwe")
 			}
 		}
@@ -855,6 +921,7 @@ func putUpdatedFile(tx *bolt.Tx, st *updateBatch, u dbTypes.SourceUpdate, p stri
 		if err := putMicrosoftKB(tx, kb); err != nil {
 			return errors.Wrap(err, "put microsoft kb")
 		}
+		st.touch(kb.KBID, ecosystemTypes.EcosystemTypeMicrosoft, "kb")
 	case "attack":
 		var a attackTypes.Attack
 		if err := json.Unmarshal(n, &a); err != nil {
@@ -866,6 +933,7 @@ func putUpdatedFile(tx *bolt.Tx, st *updateBatch, u dbTypes.SourceUpdate, p stri
 		if err := putAttack(tx, a); err != nil {
 			return errors.Wrap(err, "put attack")
 		}
+		st.touch(a.ID, "attack", string(a.Kind))
 	case "capec":
 		var c capecTypes.CAPEC
 		if err := json.Unmarshal(n, &c); err != nil {
@@ -877,6 +945,7 @@ func putUpdatedFile(tx *bolt.Tx, st *updateBatch, u dbTypes.SourceUpdate, p stri
 		if err := putCAPEC(tx, c); err != nil {
 			return errors.Wrap(err, "put capec")
 		}
+		st.touch(c.ID, "capec")
 	case "cwe":
 		var w cweTypes.CWE
 		if err := json.Unmarshal(n, &w); err != nil {
@@ -888,6 +957,7 @@ func putUpdatedFile(tx *bolt.Tx, st *updateBatch, u dbTypes.SourceUpdate, p stri
 		if err := putCWE(tx, w); err != nil {
 			return errors.Wrap(err, "put cwe")
 		}
+		st.touch(w.ID, "cwe")
 	default:
 		return errors.Errorf("unexpected directory. expected: %q, actual: %q", updateDirs, dir)
 	}
@@ -897,7 +967,7 @@ func putUpdatedFile(tx *bolt.Tx, st *updateBatch, u dbTypes.SourceUpdate, p stri
 
 // deleteSourceEntry deletes the entry of source from the map[<Source ID>]T
 // stored at key of b, and the key itself once no data source is left in it.
-func deleteSourceEntry[T any](st *updateBatch, b *bolt.Bucket, key string, source sourceTypes.SourceID, label string) error {
+func deleteSourceEntry[T any](st *updateBatch, b *bolt.Bucket, key string, source sourceTypes.SourceID, label string, path ...string) error {
 	bs := b.Get([]byte(key))
 	if len(bs) == 0 {
 		return nil
@@ -913,7 +983,7 @@ func deleteSourceEntry[T any](st *updateBatch, b *bolt.Bucket, key string, sourc
 	delete(m, source)
 
 	if len(m) == 0 {
-		if err := st.delete(b, key); err != nil {
+		if err := st.delete(b, key, path...); err != nil {
 			return errors.Wrapf(err, "delete %q", label)
 		}
 		return nil
@@ -923,7 +993,7 @@ func deleteSourceEntry[T any](st *updateBatch, b *bolt.Bucket, key string, sourc
 	if err != nil {
 		return errors.Wrapf(err, "marshal %q", label)
 	}
-	if err := st.put(b, key, bs); err != nil {
+	if err := st.put(b, key, bs, path...); err != nil {
 		return errors.Wrapf(err, "put %q", label)
 	}
 	return nil
@@ -999,7 +1069,7 @@ func applyData(tx *bolt.Tx, st *updateBatch, source sourceTypes.SourceID, id dat
 	}
 	if len(contributors) == 0 {
 		if found {
-			if err := st.delete(vrb, string(id)); err != nil {
+			if err := st.delete(vrb, string(id), "vulnerability", "root"); err != nil {
 				return errors.Wrapf(err, "delete %q", fmt.Sprintf("vulnerability -> root -> %s", id))
 			}
 		}
@@ -1050,7 +1120,7 @@ func applyData(tx *bolt.Tx, st *updateBatch, source sourceTypes.SourceID, id dat
 	if bytes.Equal(bs, before) {
 		return nil
 	}
-	if err := st.put(vrb, string(id), bs); err != nil {
+	if err := st.put(vrb, string(id), bs, "vulnerability", "root"); err != nil {
 		return errors.Wrapf(err, "put %q", fmt.Sprintf("vulnerability -> root -> %s", id))
 	}
 
@@ -1183,7 +1253,7 @@ func applyDetections(tx *bolt.Tx, st *updateBatch, source sourceTypes.SourceID, 
 			}
 
 			if len(m) == 0 {
-				if err := st.delete(edb, string(id)); err != nil {
+				if err := st.delete(edb, string(id), string(eco), "detection"); err != nil {
 					return nil, errors.Wrapf(err, "delete %q", fmt.Sprintf("%s -> detection -> %s", eco, id))
 				}
 			} else {
@@ -1191,7 +1261,7 @@ func applyDetections(tx *bolt.Tx, st *updateBatch, source sourceTypes.SourceID, 
 				if err != nil {
 					return nil, errors.Wrap(err, "marshal conditions map")
 				}
-				if err := st.put(edb, string(id), bs); err != nil {
+				if err := st.put(edb, string(id), bs, string(eco), "detection"); err != nil {
 					return nil, errors.Wrapf(err, "put %q", fmt.Sprintf("%s -> detection -> %s", eco, id))
 				}
 			}
@@ -1273,7 +1343,7 @@ func applyContents[ID ~string, T any](st *updateBatch, b *bolt.Bucket, kind stri
 			}
 
 			if len(m) == 0 {
-				if err := st.delete(b, string(cid)); err != nil {
+				if err := st.delete(b, string(cid), "vulnerability", kind); err != nil {
 					return nil, errors.Wrapf(err, "delete %q", fmt.Sprintf("vulnerability -> %s -> %s", kind, cid))
 				}
 			} else {
@@ -1281,7 +1351,7 @@ func applyContents[ID ~string, T any](st *updateBatch, b *bolt.Bucket, kind stri
 				if err != nil {
 					return nil, errors.Wrapf(err, "marshal %s map", kind)
 				}
-				if err := st.put(b, string(cid), bs); err != nil {
+				if err := st.put(b, string(cid), bs, "vulnerability", kind); err != nil {
 					return nil, errors.Wrapf(err, "put %q", fmt.Sprintf("vulnerability -> %s -> %s", kind, cid))
 				}
 			}

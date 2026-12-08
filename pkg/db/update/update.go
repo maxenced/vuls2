@@ -17,6 +17,7 @@ import (
 type options struct {
 	dbtype      string
 	dbpath      string
+	overlay     string
 	storageopts session.StorageOptions
 
 	paths []string
@@ -47,6 +48,18 @@ func (o dbpathOption) apply(opts *options) {
 
 func WithDBPath(dbpath string) Option {
 	return dbpathOption(dbpath)
+}
+
+type overlayOption string
+
+func (o overlayOption) apply(opts *options) {
+	opts.overlay = string(o)
+}
+
+// WithOverlay names the overlay of the db, which gets every key the update
+// puts or deletes: the db must hold what the overlay holds already.
+func WithOverlay(overlay string) Option {
+	return overlayOption(overlay)
 }
 
 type storageoptsOption session.StorageOptions
@@ -105,8 +118,8 @@ func WithDebug(debug bool) Option {
 // the files that differ between the two. The db ends up holding what a db
 // built with newRoot in place of oldRoot holds, without the other data
 // sources being added again. Unlike an add, an update that failed part way
-// is finished by running it again with the same repositories and paths, and
-// it has to be before another update of the db.
+// is finished by running it again with the same repositories, paths and
+// overlay, and it has to be before another update of the db.
 func Update(oldRoot, newRoot string, opts ...Option) error {
 	options := &options{
 		dbtype:      "boltdb",
@@ -116,6 +129,14 @@ func Update(oldRoot, newRoot string, opts ...Option) error {
 	}
 	for _, o := range opts {
 		o.apply(options)
+	}
+
+	// Opening an overlay that is not there creates it, empty, and it is not
+	// one of the db: a path given by mistake must leave no file behind.
+	if options.overlay != "" {
+		if _, err := os.Stat(options.overlay); err != nil {
+			return errors.Wrapf(err, "stat overlay %s (vuls db overlay init creates it)", options.overlay)
+		}
 	}
 
 	oldDir, err := os.OpenRoot(oldRoot)
@@ -133,6 +154,7 @@ func Update(oldRoot, newRoot string, opts ...Option) error {
 	s, err := (&session.Config{
 		Type:    options.dbtype,
 		Path:    options.dbpath,
+		Overlay: options.overlay,
 		Debug:   options.debug,
 		Options: options.storageopts,
 	}).New()

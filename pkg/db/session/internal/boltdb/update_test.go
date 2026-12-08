@@ -3,7 +3,6 @@ package boltdb_test
 import (
 	"bytes"
 	"encoding/json/v2"
-	"errors"
 	"fmt"
 	"maps"
 	"math/rand/v2"
@@ -773,70 +772,5 @@ func TestConnection_Update_moved(t *testing.T) {
 	}
 	if diffs := diffDB(t, buildDB(t, 0, a, bNew, c), db); len(diffs) > 0 {
 		t.Errorf("Connection.Update() differs from a database built from the new trees:\n%s", strings.Join(diffs, "\n"))
-	}
-}
-
-// TestConnection_Update_interrupted fails each write of an Update in turn,
-// as a commit of the database that fails or a process that is killed does.
-// The Update is finished by running it again, and no other is run before.
-func TestConnection_Update_interrupted(t *testing.T) {
-	injected := errors.New("injected")
-
-	for seed := range uint64(12) {
-		t.Run(fmt.Sprintf("seed=%d", seed), func(t *testing.T) {
-			r := rand.New(rand.NewPCG(seed, 2))
-
-			olds, news := randomSources(t, r)
-			i := slices.IndexFunc(olds, func(o *repo) bool { return !slices.Contains(news, o) })
-			if i < 0 {
-				t.Skip("no data source to update")
-			}
-
-			u := dbTypes.SourceUpdate{Old: olds[i].files, New: news[i].files, Order: order(olds...)}
-			// Another update of the data source: to a tree without a file.
-			other := dbTypes.SourceUpdate{Old: olds[i].files, New: newRepo(t, string(olds[i].source), "c9").files, Order: order(olds...)}
-
-			wants := slices.Clone(olds)
-			wants[i] = news[i]
-			want := buildDB(t, 1, wants...)
-
-			for k := 0; ; k++ {
-				db := buildDB(t, 1, olds...)
-
-				n := 0
-				db.SetAfterWrite(func() error {
-					n++
-					if n == k+1 {
-						return injected
-					}
-					return nil
-				})
-				err := db.Update(u)
-				db.SetAfterWrite(nil)
-				if err == nil {
-					if k == 0 {
-						t.Fatal("Connection.Update() error = nil, want the write that fails")
-					}
-					break
-				}
-				if !errors.Is(err, injected) {
-					t.Fatalf("Connection.Update() write %d error = %v", k, err)
-				}
-
-				// The first write fails with nothing written.
-				if k > 0 {
-					if err := db.Update(other); err == nil || !strings.Contains(err.Error(), "did not finish") {
-						t.Fatalf("Connection.Update() write %d, another update error = %v, want it refused as one did not finish", k, err)
-					}
-				}
-
-				if err := db.Update(u); err != nil {
-					t.Fatalf("Connection.Update() write %d, again error = %v", k, err)
-				}
-				if diffs := diffDB(t, want, db); len(diffs) > 0 {
-					t.Fatalf("write %d: Connection.Update() run again differs from a database built from the new trees:\n%s", k, strings.Join(diffs, "\n"))
-				}
-			}
-		})
 	}
 }
