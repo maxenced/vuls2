@@ -69,6 +69,11 @@ type Connection struct {
 	Config *Config
 
 	conn *bolt.DB
+
+	// afterWrite, which only tests set, runs at the end of each write
+	// transaction of Update: its error fails the transaction, as a commit of
+	// the database that fails does.
+	afterWrite func() error
 }
 
 func (c *Connection) Open() error {
@@ -679,6 +684,14 @@ func putAttackFile(tx *bolt.Tx, path string) error {
 		return errors.Errorf("attack record at %s has empty id or kind", path)
 	}
 
+	if err := putAttack(tx, a); err != nil {
+		return errors.Wrap(err, "put attack")
+	}
+
+	return nil
+}
+
+func putAttack(tx *bolt.Tx, a attackTypes.Attack) error {
 	// ATT&CK's external_id namespace is per-Kind, not global: pre-2019
 	// 1:1 course-of-action mitigations share T#### ids with their live
 	// Techniques. A nested bucket per Kind is the canonical bolt way to
@@ -727,6 +740,14 @@ func putCAPECFile(tx *bolt.Tx, path string) error {
 		return errors.Errorf("capec record at %s has empty id", path)
 	}
 
+	if err := putCAPEC(tx, c); err != nil {
+		return errors.Wrap(err, "put capec")
+	}
+
+	return nil
+}
+
+func putCAPEC(tx *bolt.Tx, c capecTypes.CAPEC) error {
 	b, err := tx.CreateBucketIfNotExists([]byte("capec"))
 	if err != nil {
 		return errors.Wrapf(err, "create %q bucket", "capec")
@@ -767,6 +788,14 @@ func putCWEFile(tx *bolt.Tx, path string) error {
 		return errors.Errorf("cwe record at %s has empty id", path)
 	}
 
+	if err := putCWE(tx, w); err != nil {
+		return errors.Wrap(err, "put cwe")
+	}
+
+	return nil
+}
+
+func putCWE(tx *bolt.Tx, w cweTypes.CWE) error {
 	b, err := tx.CreateBucketIfNotExists([]byte("cwe"))
 	if err != nil {
 		return errors.Wrapf(err, "create %q bucket", "cwe")

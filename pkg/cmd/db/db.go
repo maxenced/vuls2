@@ -11,6 +11,7 @@ import (
 	lockCmd "github.com/MaineK00n/vuls2/pkg/cmd/db/lock"
 	pushCmd "github.com/MaineK00n/vuls2/pkg/cmd/db/push"
 	searchCmd "github.com/MaineK00n/vuls2/pkg/cmd/db/search"
+	updateCmd "github.com/MaineK00n/vuls2/pkg/cmd/db/update"
 )
 
 func NewCmd() *cobra.Command {
@@ -21,7 +22,7 @@ func NewCmd() *cobra.Command {
 
 	cmd.AddCommand(
 		fetchCmd.NewCmd(), compressCmd.NewCmd(), pushCmd.NewCmd(),
-		initCmd.NewCmd(), addCmd.NewCmd(), buildCmd.NewCmd(),
+		initCmd.NewCmd(), addCmd.NewCmd(), updateCmd.NewCmd(), buildCmd.NewCmd(),
 		lockCmd.NewCmd(), searchCmd.NewCmd(),
 	)
 

@@ -35,6 +35,7 @@ type Storage interface {
 	PutMetadata(dbTypes.Metadata) error
 
 	Put(string) error
+	Update(dbTypes.SourceUpdate) error
 	GetRoot(dataTypes.RootID) (dbTypes.VulnerabilityData, error)
 	GetAdvisory(advisoryContentTypes.AdvisoryID) (map[sourceTypes.SourceID]map[dataTypes.RootID][]advisoryTypes.Advisory, error)
 	GetVulnerability(vulnerabilityContentTypes.VulnerabilityID) (map[sourceTypes.SourceID]map[dataTypes.RootID][]vulnerabilityTypes.Vulnerability, error)

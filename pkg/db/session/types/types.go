@@ -1,6 +1,7 @@
 package types
 
 import (
+	"io/fs"
 	"slices"
 	"time"
 
@@ -39,6 +40,30 @@ type Metadata struct {
 	LastModified  time.Time  `json:"last_modified,omitzero"`
 	Digest        *string    `json:"digest,omitempty"`
 	Downloaded    *time.Time `json:"downloaded,omitempty"`
+}
+
+// SourceUpdate is the change of one data source between two trees of its
+// extracted repository, for Storage.Update to apply to a database that holds
+// the data source as of Old.
+type SourceUpdate struct {
+	// Old is the tree the database holds the data source from, and New the
+	// tree to move it to: each the root of an extracted repository, with
+	// datasource.json in it.
+	Old fs.FS
+	New fs.FS
+	// Paths lists the files that differ between Old and New, as
+	// slash-separated paths from the root (what git diff --no-renames
+	// --name-only prints: a renamed file is listed under both names). Only
+	// these files and datasource.json are then read from Old and New, and
+	// each of them must be in one of the two at least.
+	// A nil Paths has the two trees walked and compared instead.
+	Paths []string
+	// Order lists the IDs of the data sources of the database in the order
+	// they were added, which is the order of the lock it was built from: all
+	// of them, or none. It places the data source in the vulnerability roots
+	// it joins; without it, the data source is listed first in them, as one
+	// added after the others would be.
+	Order []sourceTypes.SourceID
 }
 
 type VulnerabilityData struct {
